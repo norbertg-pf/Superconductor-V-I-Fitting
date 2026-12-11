@@ -1716,6 +1716,107 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
     )
 
 
+# Step 2 defaults of the GUI: cut the start of the ramp below the larger of
+# 30 A and 5 % of Imax; cut the quench drop and 1 % of the ramp before it.
+DEFAULT_TRIM_START_A = 30.0
+DEFAULT_TRIM_START_FRAC = 0.05
+QUENCH_DROP_FRAC = 0.98
+QUENCH_MARGIN_FRAC = 0.01
+
+
+def detect_quench_drop_index(x: np.ndarray) -> Optional[int]:
+    """First index after the current peak where the current falls below 98 %
+    of the peak while it decreases (the dump after a quench). None: no drop."""
+    if x is None or x.size < 10:
+        return None
+    peak_idx = int(np.nanargmax(x))
+    peak = float(x[peak_idx])
+    if peak_idx >= x.size - 3 or peak <= 0:
+        return None
+    drop_threshold = peak * QUENCH_DROP_FRAC
+    below = np.flatnonzero((x[peak_idx + 1:] < drop_threshold) & (np.diff(x[peak_idx:]) < 0))
+    return int(peak_idx + 1 + below[0]) if below.size else None
+
+
+def trim_mask(x: np.ndarray, trim_start_abs: float = DEFAULT_TRIM_START_A,
+              trim_start_frac: float = DEFAULT_TRIM_START_FRAC,
+              trim_quench: bool = True) -> Optional[np.ndarray]:
+    """Step 2 keep-mask of the current x: finite values; at or above the
+    larger of trim_start_abs and trim_start_frac * Imax; with trim_quench,
+    before the quench drop less 1 % of the kept ramp (not 1 % of all points:
+    a long rest before the ramp then cut the transition away). None: no
+    finite current."""
+    if x is None or np.asarray(x).size == 0:
+        return None
+    x_fin = np.asarray(x, dtype=float)
+    mask = np.isfinite(x_fin)
+    if not np.any(mask):
+        return None
+    x_max = float(np.nanmax(x_fin[mask]))
+    start_cut = max(max(0.0, float(trim_start_abs)), max(0.0, float(trim_start_frac)) * max(x_max, 0.0))
+    if start_cut > 0:
+        mask &= x_fin >= start_cut
+    if trim_quench:
+        stop_idx = detect_quench_drop_index(x_fin)
+        if stop_idx is not None and stop_idx > 3:
+            ramp_pts = int(np.count_nonzero(mask[:stop_idx]))
+            margin_pts = max(1, int(QUENCH_MARGIN_FRAC * ramp_pts))
+            stop_idx = max(0, stop_idx - margin_pts)
+            mask &= np.arange(x_fin.size) <= stop_idx
+    return mask
+
+
+def offset_before_trim(settings: FitSettings, x_full, y_full) -> FitSettings:
+    """Step 1 on the untrimmed sweep: settings with thermal_offset set.
+
+    The Step 2 trim (default: below 5 % of Imax) removes every I = 0 point
+    that Step 1 needs (|I| <= 2 % of Imax). Unchanged settings when Step 1
+    is off, the offset is already given, or there is no I = 0 segment.
+    """
+    if not settings.subtract_thermal_offset or settings.thermal_offset is not None:
+        return settings
+    if x_full is None or y_full is None:
+        return settings
+    v_ofs, n_zero = estimate_thermal_offset(np.asarray(x_full, dtype=float), np.asarray(y_full, dtype=float),
+                                            settings.zero_i_frac)
+    if n_zero <= 0:
+        return settings
+    from dataclasses import replace as _replace
+    return _replace(settings, thermal_offset=float(v_ofs))
+
+
+def fit_recording(t: np.ndarray, x: np.ndarray, y: np.ndarray, settings: Optional[FitSettings] = None, *,
+                  trim_start_abs: float = DEFAULT_TRIM_START_A,
+                  trim_start_frac: float = DEFAULT_TRIM_START_FRAC,
+                  trim_quench: bool = True) -> tuple[FitResult, Optional[np.ndarray]]:
+    """Run Fit of one curve as the Data Fitting tab does it.
+
+    1. Percent windows anchored to the untrimmed current range (when the
+       settings do not give pct_x_min / pct_x_max).
+    2. Step 1 (thermal offset) on the untrimmed sweep.
+    3. Step 2 trim (trim_mask), then Steps 3 to 5 (run_full_fit).
+
+    Returns (result, keep mask of the input rows or None). Host programs
+    (TapLab) call this function, so their numbers are the numbers of the tab.
+    """
+    from dataclasses import replace as _replace
+    settings = settings or FitSettings()
+    t = np.asarray(t, dtype=float)
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    n = min(t.size, x.size, y.size)
+    t, x, y = t[:n], x[:n], y[:n]
+    if settings.pct_x_min is None or settings.pct_x_max is None:
+        finite = x[np.isfinite(x)]
+        if finite.size and float(finite.max()) > float(finite.min()):
+            settings = _replace(settings, pct_x_min=float(finite.min()), pct_x_max=float(finite.max()))
+    settings = offset_before_trim(settings, x, y)
+    keep = trim_mask(x, trim_start_abs, trim_start_frac, trim_quench)
+    if keep is not None and np.any(keep):
+        t, x, y = t[keep], x[keep], y[keep]
+    return run_full_fit(t, x, y, settings), keep
+
+
 def window_average_stats(
     time: np.ndarray,
     current: Optional[np.ndarray],

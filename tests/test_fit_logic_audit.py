@@ -146,3 +146,30 @@ def test_import_of_the_service_runs_no_git():
             "assert '__version__' not in vars(fitting)\n"
             "assert fitting.__version__.startswith('v')\n")
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_fit_recording_is_the_run_fit_of_the_tab():
+    """Host programs call service.fit_recording: the same numbers as the tab (Step 1, Step 2, Steps 3-5)."""
+    t, current, e = ramp(6)
+    result, keep = S.fit_recording(t, current, e, S.FitSettings(criterion_voltage=EC, sample_length_cm=TAP_CM,
+                                                                ec1=0.1 * EC, ec2=EC))
+    reference = gui_fit(t, current, e)
+    assert keep is not None and keep.sum() < keep.size
+    for name in ("Ic", "n_value", "sigma_Ic", "sigma_n", "V_ofs", "V0", "R", "inductance_L", "r_squared"):
+        assert getattr(result, name) == getattr(reference, name), name
+
+
+def test_quench_drop_index_matches_the_loop():
+    rng = np.random.default_rng(9)
+    for _ in range(50):
+        x = np.cumsum(rng.normal(size=300)) + np.linspace(0, 40, 300)
+        x[rng.integers(0, 300, 5)] = np.nan
+        expected = None
+        peak = int(np.nanargmax(x))
+        for i in range(peak + 1, x.size):
+            if x[i] < 0.98 * x[peak] and x[i] < x[i - 1]:
+                expected = i
+                break
+        if x[peak] <= 0 or peak >= x.size - 3:
+            expected = None
+        assert S.detect_quench_drop_index(x) == expected

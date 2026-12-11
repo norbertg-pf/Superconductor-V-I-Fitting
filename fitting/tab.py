@@ -94,6 +94,9 @@ from .service import (
     DIDT_MODE_OLS,
     DIDT_MODE_THEIL_SEN,
 )
+from .service import detect_quench_drop_index as _service_detect_quench_drop_index
+from .service import offset_before_trim as _service_offset_before_trim
+from .service import trim_mask as _service_trim_mask
 from .extras import (
     ExportPlotDialog,
     FitPreset,
@@ -2327,20 +2330,8 @@ def _trim_active_curve_entry_in_place(app) -> bool:
         return True
     return False
 def _with_untrimmed_offset(settings: FitSettings, x_full, y_full) -> FitSettings:
-    """Step 1 on the untrimmed sweep. The Step 2 trim (default: below 5 % of
-    Imax) removes every I = 0 point that Step 1 needs (|I| <= 2 % of Imax),
-    so V_ofs was never subtracted and L·dI/dt, L and the ramp ratio took the
-    thermal offset. The offset measured here goes to run_full_fit."""
-    if not settings.subtract_thermal_offset or settings.thermal_offset is not None:
-        return settings
-    if x_full is None or y_full is None:
-        return settings
-    v_ofs, n_zero = estimate_thermal_offset(np.asarray(x_full, dtype=float), np.asarray(y_full, dtype=float),
-                                            settings.zero_i_frac)
-    if n_zero <= 0:
-        return settings
-    from dataclasses import replace as _replace
-    return _replace(settings, thermal_offset=float(v_ofs))
+    """Step 1 on the untrimmed sweep (service.offset_before_trim)."""
+    return _service_offset_before_trim(settings, x_full, y_full)
 
 
 def _build_trim_mask(
@@ -2365,7 +2356,6 @@ def _build_trim_mask(
     mask = np.isfinite(x)
     if not np.any(mask):
         return None
-    x_fin = np.asarray(x, dtype=float)
     if trim_start_abs is None:
         trim_start_abs = _float_from(getattr(app, "data_fit_trim_start_abs", None), 30.0)
     if trim_start_pct is None:
@@ -2376,38 +2366,12 @@ def _build_trim_mask(
         trim_quench = bool(
             getattr(app, "data_fit_trim_quench_cb", None) and app.data_fit_trim_quench_cb.isChecked()
         )
-    keep_low_abs = max(0.0, trim_start_abs)
-    keep_low_pct = max(0.0, trim_start_pct)
-    x_max = float(np.nanmax(x_fin[mask]))
-    start_cut = max(keep_low_abs, keep_low_pct * max(x_max, 0.0))
-    if start_cut > 0:
-        mask &= x_fin >= start_cut
-    if trim_quench:
-        stop_idx = _detect_quench_drop_index(x_fin)
-        if stop_idx is not None and stop_idx > 3:
-            # 1 % of the kept ramp before the drop. Before: 1 % of ALL
-            # points, so a long rest before the ramp cut away the whole
-            # transition (a 30 min rest at 100 S/s cut 180 A of the ramp).
-            ramp_pts = int(np.count_nonzero(mask[:stop_idx]))
-            margin_pts = max(1, int(0.01 * ramp_pts))
-            stop_idx = max(0, stop_idx - margin_pts)
-            idx = np.arange(x_fin.size)
-            mask &= idx <= stop_idx
-    return mask
+    # One implementation for the tab and host programs (service.trim_mask).
+    return _service_trim_mask(x, trim_start_abs, trim_start_pct, trim_quench)
 
 
 def _detect_quench_drop_index(x: np.ndarray) -> Optional[int]:
-    if x is None or x.size < 10:
-        return None
-    peak_idx = int(np.nanargmax(x))
-    peak = float(x[peak_idx])
-    if peak_idx >= x.size - 3 or peak <= 0:
-        return None
-    drop_threshold = peak * 0.98
-    for i in range(peak_idx + 1, x.size):
-        if x[i] < drop_threshold and x[i] < x[i - 1]:
-            return i
-    return None
+    return _service_detect_quench_drop_index(x)
 
 
 def _settings_from_inputs(app) -> FitSettings:
