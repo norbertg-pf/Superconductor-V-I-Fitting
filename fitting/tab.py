@@ -1117,7 +1117,7 @@ def _reset_data_fitting_defaults(app) -> None:
     if getattr(app, "data_fit_auto_ec_cb", None) is not None:
         app.data_fit_auto_ec_cb.setChecked(False)
     if getattr(app, "data_fit_auto_ec_lock_ratio_cb", None) is not None:
-        app.data_fit_auto_ec_lock_ratio_cb.setChecked(False)
+        app.data_fit_auto_ec_lock_ratio_cb.setChecked(True)
     if getattr(app, "data_fit_auto_ec1_min", None) is not None:
         app.data_fit_auto_ec1_min.setText(f"{DEFAULT_AUTO_EC1_MIN_V_PER_CM * 1.0e6:g}")
     if getattr(app, "data_fit_auto_ec2_min", None) is not None:
@@ -2326,6 +2326,23 @@ def _trim_active_curve_entry_in_place(app) -> bool:
         _refresh_curve_item(entry)
         return True
     return False
+def _with_untrimmed_offset(settings: FitSettings, x_full, y_full) -> FitSettings:
+    """Step 1 on the untrimmed sweep. The Step 2 trim (default: below 5 % of
+    Imax) removes every I = 0 point that Step 1 needs (|I| <= 2 % of Imax),
+    so V_ofs was never subtracted and L·dI/dt, L and the ramp ratio took the
+    thermal offset. The offset measured here goes to run_full_fit."""
+    if not settings.subtract_thermal_offset or settings.thermal_offset is not None:
+        return settings
+    if x_full is None or y_full is None:
+        return settings
+    v_ofs, n_zero = estimate_thermal_offset(np.asarray(x_full, dtype=float), np.asarray(y_full, dtype=float),
+                                            settings.zero_i_frac)
+    if n_zero <= 0:
+        return settings
+    from dataclasses import replace as _replace
+    return _replace(settings, thermal_offset=float(v_ofs))
+
+
 def _build_trim_mask(
     app,
     x: Optional[np.ndarray],
@@ -2368,7 +2385,11 @@ def _build_trim_mask(
     if trim_quench:
         stop_idx = _detect_quench_drop_index(x_fin)
         if stop_idx is not None and stop_idx > 3:
-            margin_pts = max(1, int(0.01 * x_fin.size))
+            # 1 % of the kept ramp before the drop. Before: 1 % of ALL
+            # points, so a long rest before the ramp cut away the whole
+            # transition (a 30 min rest at 100 S/s cut 180 A of the ramp).
+            ramp_pts = int(np.count_nonzero(mask[:stop_idx]))
+            margin_pts = max(1, int(0.01 * ramp_pts))
             stop_idx = max(0, stop_idx - margin_pts)
             idx = np.arange(x_fin.size)
             mask &= idx <= stop_idx
@@ -2471,6 +2492,7 @@ def _settings_from_inputs(app) -> FitSettings:
         ec1=ec1,
         ec2=ec2,
         auto_ec_adjust=auto_ec_adjust,
+        auto_ec_lock_iec_ratio=auto_ec_lock_iec_ratio,
         auto_ec1_min=auto_ec1_min,
         auto_ec2_min=auto_ec2_min,
         auto_ec1_max=auto_ec1_max,
@@ -2619,7 +2641,7 @@ def _settings_from_profile(profile: dict, *, use_length: bool, length_cm: float)
         profile, "auto_target_r2", DEFAULT_AUTO_EC_TARGET_R2,
     )
     auto_ec_adjust = bool(profile.get("auto_ec_adjust", False))
-    auto_ec_lock_iec_ratio = bool(profile.get("auto_ec_lock_iec_ratio", False))
+    auto_ec_lock_iec_ratio = bool(profile.get("auto_ec_lock_iec_ratio", True))
 
     return FitSettings(
         didt_low_frac=_profile_text_float(profile, "didt_low", DEFAULT_DIDT_LOW_FRAC * 100, as_fraction=True),
@@ -3359,7 +3381,7 @@ def _update_method_mode_ui(app) -> None:
     method = _active_fit_method(app)
     is_loglog = method == FIT_METHOD_LOG_LOG
     has_length = app.data_fit_use_length_cb.isChecked()
-    units = "µV/cm" if has_length else "µV"
+    units = "µV/cm" if has_length else "mV"     # _settings_from_inputs reads mV without the tap
     if is_loglog:
         if getattr(app, "data_fit_power_low_label", None) is not None:
             app.data_fit_power_low_label.setText(f"Ec1 ({units})")
@@ -4441,10 +4463,14 @@ def _format_result(result) -> str:
     sigma_n = getattr(result, "sigma_n", 0.0)
     if sigma_Ic > 0:
         lines.append(f"Ic            = {result.Ic:.6g} ± {sigma_Ic:.3g} A")
+    elif not np.isfinite(sigma_Ic):
+        lines.append(f"Ic            = {result.Ic:.6g} ± n/a A  (no covariance)")
     else:
         lines.append(f"Ic            = {result.Ic:.6g} A")
     if sigma_n > 0:
         lines.append(f"n-value       = {result.n_value:.2f} ± {sigma_n:.2f}")
+    elif not np.isfinite(sigma_n):
+        lines.append(f"n-value       = {result.n_value:.2f} ± n/a  (no covariance)")
     else:
         lines.append(f"n-value       = {result.n_value:.2f}")
     lines.append(f"{v_name:<13} = {_format_engineering(result.criterion, v_unit, 2)}")
@@ -5246,6 +5272,7 @@ def run_fit(app):
                 all_results.append((label, result))
                 lines.append(f"[{label}] FIT FAILED: {result.message}")
                 continue
+            entry_settings = _with_untrimmed_offset(entry_settings, ex_full, ey_full)
             try:
                 result = run_full_fit(fit_entry["t"], fit_entry["x"], fit_entry["y"], entry_settings)
             except Exception as exc:
@@ -5573,18 +5600,14 @@ def _post_fit_warnings(app, result, settings) -> None:
             f"quasi-static measurement — slow the ramp to reduce this ratio."
         )
     # Non-linear: fall back to generic too-few-samples warning on the power window.
-    if not is_loglog:
-        lo, hi = result.power_fit_window
-        transformed = _apply_transforms(app)
-        x = transformed["x"]
-        if x is not None and x.size:
-            mask = (x >= lo) & (x <= hi)
-            n_points = int(np.count_nonzero(mask))
-            if n_points < 30:
-                warnings.append(
-                    f"Power-law window contains only {n_points} samples — consider "
-                    f"widening it or lowering the averaging factor for a more reliable fit."
-                )
+    if not is_loglog and getattr(result, "insufficient_n_points", False):
+        # Counted by run_full_fit on the fitted curve itself. Before, the
+        # count came from the preview selection, also for another curve.
+        n_points = int(getattr(result, "n_points_used", 0) or 0)
+        warnings.append(
+            f"Power-law window contains only {n_points} samples — consider "
+            f"widening it or lowering the averaging factor for a more reliable fit."
+        )
     if not warnings:
         _clear_warning(app)
         return
@@ -9869,6 +9892,9 @@ def _fit_single_curve(app, entry: dict) -> None:
     except Exception as exc:
         QMessageBox.critical(app, "Data Fitting", f"Invalid input: {exc}")
         return
+    x_full = entry.get("x_orig") if entry.get("x_orig") is not None else entry.get("x")
+    y_full = entry.get("y_orig") if entry.get("y_orig") is not None else entry.get("y")
+    settings = _with_untrimmed_offset(settings, x_full, y_full)
     try:
         result = run_full_fit(entry["t"], entry["x"], entry["y"], settings)
     except Exception as exc:

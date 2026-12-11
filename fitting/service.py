@@ -12,7 +12,7 @@ from typing import Optional
 
 import numpy as np
 from scipy.optimize import curve_fit
-from scipy.signal import savgol_filter
+from scipy.signal import savgol_coeffs, savgol_filter
 
 
 DEFAULT_DIDT_LOW_FRAC = 0.40
@@ -52,6 +52,7 @@ DEFAULT_ZERO_I_FRAC = 0.02      # 2 %
 # Post-fit warning thresholds.
 RAMP_INDUCTIVE_WARN_RATIO = 0.10   # |L·dI/dt| / (Ec·L_v) above this → quasi-static assumption violated
 MIN_N_WINDOW_POINTS = 50           # IEC decade fit becomes noisy with too few samples
+MIN_NONLINEAR_WINDOW_POINTS = 30   # Non-linear fit: fewer samples in the power-law window give a warning
 
 # Fit method identifiers.
 FIT_METHOD_LOG_LOG = "log_log"          # linear fit of log10(E_sc) vs log10(I), IEC 61788
@@ -121,6 +122,12 @@ class FitSettings:
     # Step 1 — thermal offset subtraction.
     subtract_thermal_offset: bool = True
     zero_i_frac: float = DEFAULT_ZERO_I_FRAC
+    # V_ofs measured before the Step 2 trim (Y units). None: run_full_fit
+    # measures it on the arrays it gets. The GUI trims the start of the ramp
+    # (5 % of Imax) before the fit, which removes every I = 0 point that
+    # Step 1 needs (|I| <= 2 % of Imax): measure V_ofs on the untrimmed
+    # sweep (estimate_thermal_offset) and pass it here.
+    thermal_offset: Optional[float] = None
     weight_mode: str = DEFAULT_WEIGHT_MODE
     baseline_mode: str = DEFAULT_BASELINE_MODE
     didt_mode: str = DEFAULT_DIDT_MODE
@@ -216,12 +223,20 @@ def adaptive_smooth_for_ec_window(y: np.ndarray, ec1: float, ec2: float) -> np.n
 
     Goal: suppress high-frequency noise so Ec1/Ec2 crossing detection is stable.
     """
+    return _ec_smoothing(y, ec1, ec2)[0]
+
+
+def _ec_smoothing(y: np.ndarray, ec1: float, ec2: float) -> tuple[np.ndarray, int, int]:
+    """(smoothed values, Savitzky-Golay window, polynomial order) of
+    adaptive_smooth_for_ec_window. Window 1: the values are not smoothed.
+    The filter is linear, so _smoothed_loglog_covariance can carry the noise
+    of the measured points through it."""
     arr = np.asarray(y, dtype=float)
     if arr.size < 7:
-        return arr
+        return arr, 1, 0
     diffs = np.diff(arr)
     if diffs.size < 5:
-        return arr
+        return arr, 1, 0
     mad = float(np.median(np.abs(diffs - np.median(diffs))))
     sigma_hf = 1.4826 * mad / np.sqrt(2.0)
 
@@ -242,7 +257,7 @@ def adaptive_smooth_for_ec_window(y: np.ndarray, ec1: float, ec2: float) -> np.n
         span = 0.0
     target_sigma = max(0.005 * ec1_abs, 1e-4 * span)
     if sigma_hf <= target_sigma:
-        return arr
+        return arr, 1, 0
 
     # Savitzky-Golay preserves local curve shape (knee position/slope) much
     # better than a plain moving average, which is important for IEC windows.
@@ -258,6 +273,8 @@ def adaptive_smooth_for_ec_window(y: np.ndarray, ec1: float, ec2: float) -> np.n
     if win % 2 == 0:
         win += 1
     poly = 2 if win >= 5 else 1
+    if win > n:         # savgol_filter(mode="interp") needs window <= size
+        return arr, 1, 0
     sm = savgol_filter(arr, window_length=win, polyorder=poly, mode="interp")
 
     # Optional second pass if still above target noise.
@@ -269,9 +286,83 @@ def adaptive_smooth_for_ec_window(y: np.ndarray, ec1: float, ec2: float) -> np.n
             win2 = min(max_win, max(win + 2, int(np.ceil(win * (sigma_sm / target_sigma) ** 2))))
             if win2 % 2 == 0:
                 win2 += 1
-            sm = savgol_filter(arr, window_length=win2, polyorder=poly, mode="interp")
+            if win2 <= n:
+                sm = savgol_filter(arr, window_length=win2, polyorder=poly, mode="interp")
+                win = win2
 
-    return sm
+    return sm, win, poly
+
+
+def _savgol_transpose(a: np.ndarray, window: int, poly: int) -> np.ndarray:
+    """S^T a for the linear operator S of savgol_filter(x, window, poly, mode="interp").
+
+    Interior rows of S hold the symmetric smoothing coefficients; the first and
+    last window // 2 rows hold the polynomial fit to the first and last
+    `window` values (scipy's mode="interp"). a^T (S x) == (S^T a)^T x for any x
+    (tests/test_fit_logic_audit.py checks it against scipy).
+    """
+    a = np.asarray(a, dtype=float)
+    n = a.size
+    if window <= 1 or n == 0:
+        return a.copy()
+    half = window // 2
+    coeffs = savgol_coeffs(window, poly)          # deriv 0: symmetric
+    interior = a.copy()
+    interior[:half] = 0.0
+    interior[n - half:] = 0.0
+    out = np.convolve(interior, coeffs, mode="same")
+    pos = np.arange(window, dtype=float)
+    vander = np.vander(pos, poly + 1)
+    projection = vander @ np.linalg.pinv(vander)  # Least-squares polynomial of the edge window
+    out[:window] += a[:half] @ projection[:half, :]
+    out[n - window:] += a[n - half:] @ projection[window - half:, :]
+    return out
+
+
+def _smoothed_loglog_covariance(raw: np.ndarray, smoothed: np.ndarray, mask: np.ndarray,
+                                log_i: np.ndarray, weights: np.ndarray, window: int, poly: int,
+                                x_window: Optional[np.ndarray] = None,
+                                baseline_cov: Optional[np.ndarray] = None) -> np.ndarray:
+    """Covariance of (slope, intercept) of the weighted line through
+    log10(smoothed[mask]) against log_i, from the noise of the MEASURED points.
+
+    Delta method: d(coefficients) = M · D · S · d(raw), with S the smoothing
+    filter, D = 1 / (smoothed · ln 10) on the window and M the weighted least
+    squares solution. The noise of the raw points is one white level from
+    their first differences around the window (robust MAD). Not included:
+    the noise of V0 and R (Step 4) and of the current, correlated noise
+    (drift, pick-up) and the choice of the window by the noisy curve.
+    With `baseline_cov` (and the currents `x_window` of the window) the
+    covariance of the Step 4 line is added: an error of V0 and R moves the
+    low end of the decade most and tilts the line. The smoothing keeps a
+    straight line, so this term needs no filter.
+    """
+    raw = np.asarray(raw, dtype=float)
+    n = raw.size
+    w = np.asarray(weights, dtype=float)
+    design = np.column_stack([log_i, np.ones_like(log_i)])
+    normal = design.T @ (design * w[:, None])
+    solve = np.linalg.solve(normal, (design * w[:, None]).T)     # 2 x m
+    scale = 1.0 / (np.asarray(smoothed, dtype=float)[mask] * np.log(10.0))
+    rows = np.zeros((2, n))
+    rows[:, mask] = solve * scale[None, :]
+    if window > 1 and n >= window:
+        rows = np.vstack([_savgol_transpose(rows[0], window, poly), _savgol_transpose(rows[1], window, poly)])
+    support = np.flatnonzero(np.any(rows != 0.0, axis=0))
+    if support.size == 0:
+        return np.full((2, 2), np.nan)
+    lo = max(0, int(support[0]) - 1)
+    hi = min(n, int(support[-1]) + 2)
+    diffs = np.diff(raw[lo:hi])
+    diffs = diffs[np.isfinite(diffs)]
+    if diffs.size < 3:
+        return np.full((2, 2), np.nan)
+    noise = 1.4826 * float(np.median(np.abs(diffs - np.median(diffs)))) / np.sqrt(2.0)
+    part = rows[:, support]
+    cov = (noise * noise) * (part @ part.T)
+    if baseline_cov is not None and x_window is not None:
+        cov = cov + _baseline_term(solve * scale[None, :], np.asarray(x_window, dtype=float), baseline_cov)
+    return cov
 
 
 def pick_loglog_i_window_from_thresholds(
@@ -454,6 +545,57 @@ def fit_linear_baseline(x: np.ndarray, y: np.ndarray, x_lo: float, x_hi: float,
     raise ValueError(f"Unknown baseline mode: {mode}")
 
 
+# Asymptotic efficiency of the Step 4 line estimators against least squares
+# for Gaussian noise (variance = least-squares variance / efficiency).
+_BASELINE_EFFICIENCY = {BASELINE_MODE_OLS: 1.0, BASELINE_MODE_HUBER: 0.95, BASELINE_MODE_THEIL_SEN: 0.91}
+
+
+def baseline_covariance(x: np.ndarray, y: np.ndarray, x_lo: float, x_hi: float, V0: float, R: float,
+                        mode: str = DEFAULT_BASELINE_MODE) -> np.ndarray:
+    """2 x 2 covariance of (V0, R) of the Step 4 line y = V0 + R*x on [x_lo, x_hi].
+
+    Least-squares form with the robust noise (MAD) of the residuals, divided
+    by the efficiency of the estimator. Theil-Sen uses 200 of the points
+    (_theil_sen_line), so only these count. Assumes white noise; NaN when
+    the window has fewer than 3 points.
+    """
+    x, y = _clean_arrays(x, y)
+    mask = (x >= x_lo) & (x <= x_hi)
+    xm, ym = x[mask], y[mask]
+    fit_mode = str(mode or DEFAULT_BASELINE_MODE).strip().lower()
+    if fit_mode == BASELINE_MODE_THEIL_SEN and xm.size > 200:
+        idx = np.linspace(0, xm.size - 1, 200, dtype=int)
+        xm, ym = xm[idx], ym[idx]
+    if xm.size < 3:
+        return np.full((2, 2), np.nan)
+    resid = ym - (V0 + R * xm)
+    noise = 1.4826 * float(np.median(np.abs(resid - np.median(resid))))
+    if not noise > 0:
+        noise = float(np.std(resid))
+    design = np.column_stack([np.ones_like(xm), xm])
+    try:
+        inverse = np.linalg.inv(design.T @ design)
+    except np.linalg.LinAlgError:
+        return np.full((2, 2), np.nan)
+    return (noise * noise / _BASELINE_EFFICIENCY.get(fit_mode, 1.0)) * inverse
+
+
+def _baseline_term(solve: np.ndarray, x_window: np.ndarray, baseline_cov: Optional[np.ndarray]) -> np.ndarray:
+    """Covariance that the Step 4 line adds to fitted parameters.
+
+    `solve` maps a change of the fitted signal on the window to a change of
+    the parameters. The signal is y - V0 - R*x, so a change (dV0, dR) of
+    the line changes it by -(dV0 + dR*x).
+    """
+    if baseline_cov is None:
+        return np.zeros((solve.shape[0], solve.shape[0]))
+    cov_b = np.asarray(baseline_cov, dtype=float)
+    if cov_b.shape != (2, 2) or not np.all(np.isfinite(cov_b)):
+        return np.full((solve.shape[0], solve.shape[0]), np.nan)
+    jac = -solve @ np.column_stack([np.ones_like(x_window), x_window])
+    return jac @ cov_b @ jac.T
+
+
 def _power_law_model(x, Ic, n, V0, R, Vc):
     """Model with V0, R, Vc fixed — only Ic and n are free."""
     return V0 + R * x + Vc * np.power(np.clip(x / Ic, 1e-30, None), n)
@@ -617,6 +759,14 @@ def estimate_point_noise(x: np.ndarray, signal: np.ndarray,
     return np.maximum(local_sigma, floor)
 
 
+def _standard_error(variance) -> float:
+    """sqrt of a variance from a covariance matrix; NaN when it is not finite."""
+    variance = float(variance)
+    if not np.isfinite(variance):
+        return float("nan")
+    return float(np.sqrt(max(0.0, variance)))
+
+
 def _huber_weights(residuals: np.ndarray, c: float = 1.345) -> np.ndarray:
     a = np.abs(residuals)
     w = np.ones_like(a, dtype=float)
@@ -632,11 +782,14 @@ def fit_power_law(x: np.ndarray, y: np.ndarray, x_lo: float, x_hi: float,
                   chi_sqr_tol: float = DEFAULT_CHI_SQR_TOL,
                   point_sigma: Optional[np.ndarray] = None,
                   weight_mode: str = DEFAULT_WEIGHT_MODE,
+                  baseline_cov: Optional[np.ndarray] = None,
                   ) -> tuple[float, float, float, float, float, float]:
     """Fit Ic, n in y = V0 + R*x + Vc*(x/Ic)^n on [x_lo, x_hi] with V0, R, Vc fixed.
 
     Returns (Ic, n, chi_sqr, sigma_Ic, sigma_n, r_squared).
-    Uncertainties come from the scaled covariance reported by ``curve_fit``;
+    Uncertainties come from the scaled covariance reported by ``curve_fit``,
+    plus the covariance of the Step 4 line when ``baseline_cov`` is given
+    (V0 and R are fixed in this fit, but they are measured too);
     R² is 1 − SS_res/SS_tot over the fit window.
     """
     x, y = _clean_arrays(x, y)
@@ -665,6 +818,7 @@ def fit_power_law(x: np.ndarray, y: np.ndarray, x_lo: float, x_hi: float,
     robust_mode = (weight_mode == WEIGHT_MODE_ROBUST)
     # In robust mode run an IRLS loop by inflating sigma for outliers.
     robust_w = np.ones_like(xm, dtype=float)
+    sigma_eff = None
     for _ in range(5 if robust_mode else 1):
         sigma_eff = None
         if sigma_fit is not None:
@@ -690,18 +844,24 @@ def fit_power_law(x: np.ndarray, y: np.ndarray, x_lo: float, x_hi: float,
     model_y = model(xm, Ic, n_val)
     residuals = ym - model_y
     chi_sqr = float(np.sum(residuals ** 2))
+    if baseline_cov is not None and np.all(np.isfinite(pcov)):
+        ratio = np.clip(xm / Ic, 1e-30, None)
+        power = Vc * np.power(ratio, n_val)
+        jac = np.column_stack([-(n_val / Ic) * power, power * np.log(ratio)])
+        wts = np.ones_like(xm) if sigma_eff is None else 1.0 / np.square(sigma_eff)
+        try:
+            solve = np.linalg.solve(jac.T @ (jac * wts[:, None]), (jac * wts[:, None]).T)
+            pcov = pcov + _baseline_term(solve, xm, baseline_cov)
+        except np.linalg.LinAlgError:
+            pcov = np.full((2, 2), np.nan)
     # Standard errors from the covariance diagonal (curve_fit has already
-    # scaled it by the residual variance unless absolute_sigma=True).
+    # scaled it by the residual variance unless absolute_sigma=True). No
+    # covariance (inf or NaN) gives NaN, never 0: "± 0" reads as exact.
     try:
-        sigma_Ic = float(np.sqrt(max(0.0, pcov[0, 0])))
-        sigma_n = float(np.sqrt(max(0.0, pcov[1, 1])))
-        if not np.isfinite(sigma_Ic):
-            sigma_Ic = 0.0
-        if not np.isfinite(sigma_n):
-            sigma_n = 0.0
+        sigma_Ic = _standard_error(pcov[0, 0])
+        sigma_n = _standard_error(pcov[1, 1])
     except Exception:
-        sigma_Ic = 0.0
-        sigma_n = 0.0
+        sigma_Ic = sigma_n = float("nan")
     ss_tot = float(np.sum((ym - np.mean(ym)) ** 2))
     r_squared = float(1.0 - chi_sqr / ss_tot) if ss_tot > 0 else 0.0
     return Ic, n_val, chi_sqr, sigma_Ic, sigma_n, r_squared
@@ -713,6 +873,7 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
                         criterion_E: Optional[float] = None,
                         point_sigma: Optional[np.ndarray] = None,
                         weight_mode: str = DEFAULT_WEIGHT_MODE,
+                        baseline_cov: Optional[np.ndarray] = None,
                         ) -> tuple[float, float, float, int, tuple[float, float],
                                    float, float, float]:
     """IEC 61788 decade n-value: linear fit of log10(E_sc) vs log10(I).
@@ -729,15 +890,21 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
       1) Sort by current and compute E_sc = y - (V0 + R*I).
       2) Build E_sc_smooth with adaptive_smooth_for_ec_window(...).
       3) Ignore the first 50 % of current span (ramp-start guard).
-      4) Keep points where E_sc_smooth is inside [Ec1, Ec2].
-      5) Fit log10(E_sc_smooth) vs log10(I).
-      6) Report I-window from the same threshold crossings used by Step-5 UI:
-         first I where E_sc_smooth >= Ec1 and first I where E_sc_smooth >= Ec2.
+      4) Find the I-window from the same threshold crossings used by the
+         Step-5 UI: the first I where E_sc_smooth >= Ec2, then back to the
+         last I where E_sc_smooth <= Ec1.
+      5) Fit log10(E_sc_smooth) vs log10(I) in that window (E_sc_smooth > 0).
+      6) Standard errors: the noise of the MEASURED points carried through
+         the smoothing filter and the regression (delta method,
+         _smoothed_loglog_covariance). The covariance that polyfit gives
+         for the smoothed points assumes independent residuals; the smoothed
+         points are strongly correlated, and that covariance was 7 to 19
+         times too small (audit of 11 Dec 2026).
 
     Returns (Ic_at_Ec2, n, chi_sqr, n_points, (I_lo, I_hi),
              sigma_Ic, sigma_n, r_squared).
-    Standard errors are derived from the log-space polyfit covariance;
-    R² is computed on log10(E_sc) vs the linear model.
+    Standard errors come from the noise of the measured points (step 6);
+    R² is computed on log10(E_sc_smooth) vs the linear model.
     """
     x, y = _clean_arrays(x, y)
     if Ec2 <= Ec1 or Ec1 <= 0:
@@ -751,7 +918,7 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
         raise ValueError("No points with I > 0; cannot fit on a log axis.")
     xs = xs[pos]
     e_sc = e_sc[pos]
-    e_sc_bounds = adaptive_smooth_for_ec_window(e_sc, Ec1, Ec2)
+    e_sc_bounds, sg_window, sg_poly = _ec_smoothing(e_sc, Ec1, Ec2)
     x_guard_lo = float(np.min(xs)) + DEFAULT_EC_WINDOW_GUARD_FRAC * (float(np.max(xs)) - float(np.min(xs)))
     in_guard = xs >= x_guard_lo
     above_Ec2 = np.where((e_sc_bounds >= Ec2) & in_guard)[0]
@@ -769,11 +936,13 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
     I_lo, I_hi = pick_loglog_i_window_from_thresholds(
         xs, e_sc_bounds, ec1=Ec1, ec2=Ec2, guard_fraction=DEFAULT_EC_WINDOW_GUARD_FRAC,
     )
+    # A smoothed value at or below zero has no logarithm: it is left out, not
+    # clipped to 1e-30 (log10 = -30 would be an extreme outlier in the fit).
     mask = (
         (xs >= I_lo)
         & (xs <= I_hi)
         & np.isfinite(e_sc_bounds)
-        & np.isfinite(xs)
+        & (e_sc_bounds > 0)
     )
     n_pts = int(np.count_nonzero(mask))
     if n_pts < 4:
@@ -783,7 +952,7 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
             "Slow the ramp, reduce averaging, or widen the decade."
         )
     log_I = np.log10(xs[mask])
-    e_fit = np.clip(e_sc_bounds[mask], 1e-30, None)
+    e_fit = e_sc_bounds[mask]
     log_E = np.log10(e_fit)
     w = np.ones_like(log_E, dtype=float)
     if weight_mode in (WEIGHT_MODE_WEIGHTED, WEIGHT_MODE_ROBUST):
@@ -807,7 +976,8 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
         w = w * (1.0 + TRANSITION_WEIGHT_GAIN * position)
 
     robust_mode = (weight_mode == WEIGHT_MODE_ROBUST)
-    coeffs = np.polyfit(log_I, log_E, 1, w=np.sqrt(w))
+    w_used = w
+    coeffs = np.polyfit(log_I, log_E, 1, w=np.sqrt(w_used))
     for _ in range(5 if robust_mode else 1):
         slope, intercept = float(coeffs[0]), float(coeffs[1])
         if not robust_mode:
@@ -816,16 +986,24 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
         scale = 1.4826 * np.median(np.abs(res - np.median(res)))
         if scale <= 1e-12:
             break
-        w_rob = _huber_weights(res / scale)
-        coeffs = np.polyfit(log_I, log_E, 1, w=np.sqrt(w * w_rob))
+        w_used = w * _huber_weights(res / scale)
+        coeffs = np.polyfit(log_I, log_E, 1, w=np.sqrt(w_used))
     slope, intercept = float(coeffs[0]), float(coeffs[1])
+    # Covariance from the noise of the measured points, carried through the
+    # smoothing filter and the weighted line (with the weights of the final
+    # fit). Not the polyfit covariance of the smoothed points: they are
+    # correlated, and it was 7 to 19 times too small. No covariance gives
+    # NaN, never 0: "± 0" reads as exact.
     try:
-        _, cov = np.polyfit(log_I, log_E, 1, w=np.sqrt(w), cov=True)
-        sigma_slope = float(np.sqrt(max(0.0, cov[0, 0])))
-        sigma_intercept = float(np.sqrt(max(0.0, cov[1, 1])))
+        cov = _smoothed_loglog_covariance(e_sc, e_sc_bounds, mask, log_I, w_used, sg_window, sg_poly,
+                                          x_window=xs[mask], baseline_cov=baseline_cov)
+        if not np.all(np.isfinite(cov)):
+            raise ValueError("no finite covariance")
+        sigma_slope = _standard_error(cov[0, 0])
+        sigma_intercept = _standard_error(cov[1, 1])
         cov_slope_intercept = float(cov[0, 1])
     except (ValueError, np.linalg.LinAlgError):
-        sigma_slope = sigma_intercept = cov_slope_intercept = 0.0
+        sigma_slope = sigma_intercept = cov_slope_intercept = float("nan")
     n_val = slope
     if abs(n_val) < 1e-12:
         raise ValueError("Power-law slope collapsed to zero; cannot solve for Ic.")
@@ -841,11 +1019,11 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
     # tracks fit quality across the cleaner transition instead of being
     # dragged down by the baseline-dominated low end. Reduces to the standard
     # unweighted R² when w ≡ 1 (equal-weight mode).
-    w_sum = float(np.sum(w))
+    w_sum = float(np.sum(w_used))
     if w_sum > 0:
-        log_E_mean_w = float(np.sum(w * log_E) / w_sum)
-        ss_res_w = float(np.sum(w * residuals ** 2))
-        ss_tot_w = float(np.sum(w * (log_E - log_E_mean_w) ** 2))
+        log_E_mean_w = float(np.sum(w_used * log_E) / w_sum)
+        ss_res_w = float(np.sum(w_used * residuals ** 2))
+        ss_tot_w = float(np.sum(w_used * (log_E - log_E_mean_w) ** 2))
         r_squared = float(1.0 - ss_res_w / ss_tot_w) if ss_tot_w > 0 else 0.0
     else:
         ss_tot = float(np.sum((log_E - np.mean(log_E)) ** 2))
@@ -859,7 +1037,8 @@ def fit_n_value_log_log(x: np.ndarray, y: np.ndarray,
         + d_by_slope ** 2 * sigma_slope ** 2
         + 2.0 * d_by_intercept * d_by_slope * cov_slope_intercept
     )
-    sigma_log_Ic = float(np.sqrt(max(0.0, var_log_Ic)))
+    # NaN stays NaN (max(0.0, nan) would give 0.0); a rounding below 0 gives 0.
+    sigma_log_Ic = float("nan") if np.isnan(var_log_Ic) else float(np.sqrt(max(0.0, var_log_Ic)))
     # σ(Ic) ≈ Ic · ln(10) · σ(log10 Ic) for small relative error.
     sigma_Ic = float(Ic_at_crit * np.log(10.0) * sigma_log_Ic)
     sigma_n = float(sigma_slope)
@@ -894,6 +1073,7 @@ def auto_adjust_loglog_window(
     lock_iec_ratio: bool = True,
     max_iterations: int = AUTO_EC_MAX_ITERATIONS,
     rel_tol: float = AUTO_EC_REL_TOL,
+    baseline_cov: Optional[np.ndarray] = None,
 ) -> tuple[tuple, float, float, int, bool]:
     """Auto-adjust the log-log decade window to maximize R².
 
@@ -917,6 +1097,7 @@ def auto_adjust_loglog_window(
             ec1_max=ec1_max, ec2_max=ec2_max,
             target_r2=target_r2,
             max_iterations=max_iterations, rel_tol=rel_tol,
+            baseline_cov=baseline_cov,
         )
     return _auto_adjust_loglog_window_independent(
         x, y, V0=V0, R=R, ec1=ec1, ec2=ec2,
@@ -926,6 +1107,7 @@ def auto_adjust_loglog_window(
         ec1_max=ec1_max, ec2_max=ec2_max,
         target_r2=target_r2,
         max_iterations=max_iterations, rel_tol=rel_tol,
+        baseline_cov=baseline_cov,
     )
 
 
@@ -943,6 +1125,7 @@ def _auto_adjust_loglog_window_iec_ratio(
     target_r2: float,
     max_iterations: int,
     rel_tol: float,
+    baseline_cov: Optional[np.ndarray] = None,
 ) -> tuple[tuple, float, float, int, bool]:
     """Slide the IEC decade window to maximize R² while preserving Ec2/Ec1 = 10.
 
@@ -974,13 +1157,17 @@ def _auto_adjust_loglog_window_iec_ratio(
             criterion_E=criterion_E,
             point_sigma=point_sigma,
             weight_mode=weight_mode,
+            baseline_cov=baseline_cov,
         )
 
     # Translate the per-end caps into a single feasible interval on Ec2.
     # When a cap is missing, the only constraint on that side is the
     # starting pair itself, so the search collapses gracefully.
-    e1_lo = float(ec1_min) if (ec1_min is not None and ec1_min > 0) else float(ec1) / R_RATIO
-    e1_hi = float(ec1_max) if (ec1_max is not None and ec1_max > 0) else float(ec1) / R_RATIO
+    # A missing Ec1 cap keeps Ec1 at the start pair (Ec2/R) in that direction,
+    # as documented on FitSettings. Before: Ec1/R, which let a missing lower
+    # cap slide the window one decade down.
+    e1_lo = float(ec1_min) if (ec1_min is not None and ec1_min > 0) else float(ec2) / R_RATIO
+    e1_hi = float(ec1_max) if (ec1_max is not None and ec1_max > 0) else float(ec2) / R_RATIO
     e2_lo_cap = float(ec2_min) if (ec2_min is not None and ec2_min > 0) else float(ec2)
     e2_hi_cap = float(ec2_max) if (ec2_max is not None and ec2_max > 0) else float(ec2)
     if e1_hi < e1_lo:
@@ -1082,6 +1269,7 @@ def _auto_adjust_loglog_window_independent(
     target_r2: float,
     max_iterations: int,
     rel_tol: float,
+    baseline_cov: Optional[np.ndarray] = None,
 ) -> tuple[tuple, float, float, int, bool]:
     """Independently optimise Ec1 and Ec2 to maximize R² (legacy mode).
 
@@ -1107,6 +1295,7 @@ def _auto_adjust_loglog_window_independent(
             criterion_E=criterion_E,
             point_sigma=point_sigma,
             weight_mode=weight_mode,
+            baseline_cov=baseline_cov,
         )
 
     e1_lo = float(ec1_min) if (ec1_min is not None and ec1_min > 0) else float(ec1)
@@ -1271,7 +1460,11 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
     V_ofs = 0.0
     thermal_applied = False
     if getattr(settings, "subtract_thermal_offset", True):
-        V_ofs, n_zero = estimate_thermal_offset(x, y, settings.zero_i_frac)
+        given = getattr(settings, "thermal_offset", None)
+        if given is not None and np.isfinite(given):
+            V_ofs, n_zero = float(given), 1     # Measured before the Step 2 trim
+        else:
+            V_ofs, n_zero = estimate_thermal_offset(x, y, settings.zero_i_frac)
         if n_zero > 0:
             y = y - V_ofs
             thermal_applied = True
@@ -1298,6 +1491,9 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
         V0, R = fit_linear_baseline(x, y, lin_lo, lin_hi, mode=baseline_mode)
     except ValueError as exc:
         return FitResult(ok=False, message=f"Linear baseline fit failed: {exc}")
+    # Its uncertainty goes into σ(Ic) and σ(n): an error of V0 and R moves
+    # the low end of the n-value window most (audit of 11 Dec 2026).
+    base_cov = baseline_covariance(x, y, lin_lo, lin_hi, V0, R, baseline_mode)
 
     # V0 is in Y-units. With sample-length normalisation, Y is in V/cm, so
     # the full inductive voltage is V0 * L_v and L = (V0 * L_v) / di_dt.
@@ -1338,6 +1534,7 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
                         target_r2=settings.auto_ec_target_r2,
                         lock_iec_ratio=getattr(
                             settings, "auto_ec_lock_iec_ratio", True),
+                        baseline_cov=base_cov,
                     )
                 )
             except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
@@ -1359,6 +1556,7 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
                     criterion_E=crit_for_ic,
                     point_sigma=point_sigma,
                     weight_mode=weight_mode,
+                    baseline_cov=base_cov,
                 )
             except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
                 return FitResult(ok=False, message=f"Log-log n-value fit failed: {exc}")
@@ -1440,6 +1638,9 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
     ic_history: list[float] = []
     last_Ic = None
     iterations_used = 0
+    power_hi_start = power_hi
+    window_used = (power_lo, power_hi)
+    points_used = 0
     for iteration in range(1, max(1, settings.max_iterations) + 1):
         iterations_used = iteration
         try:
@@ -1450,9 +1651,12 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
                 chi_sqr_tol=settings.chi_sqr_tolerance,
                 point_sigma=point_sigma,
                 weight_mode=weight_mode,
+                baseline_cov=base_cov,
             )
         except (ValueError, RuntimeError) as exc:
             return FitResult(ok=False, message=f"Power-law fit failed: {exc}")
+        window_used = (power_lo, power_hi)
+        points_used = int(np.count_nonzero((x >= power_lo) & (x <= power_hi) & (x > 0)))
         ic_history.append(Ic)
         if last_Ic is not None and last_Ic > 0:
             rel_change = abs(Ic - last_Ic) / last_Ic
@@ -1460,8 +1664,11 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
                 last_Ic = Ic
                 break
         last_Ic = Ic
-        # Shrink the upper bound to Ic for the next iteration.
-        power_hi = min(power_hi, Ic)
+        # The upper bound follows Ic for the next iteration (self-consistent
+        # window). From the start bound, not from the last bound: with
+        # min(power_hi, Ic) the window could only shrink, so a low first Ic
+        # removed the data that could correct it.
+        power_hi = min(power_hi_start, Ic)
         if power_hi <= power_lo:
             break
 
@@ -1487,21 +1694,21 @@ def run_full_fit(t: np.ndarray, x: np.ndarray, y: np.ndarray,
         chi_sqr=chi_sqr,
         ic_history=ic_history,
         linear_fit_window=(lin_lo, lin_hi),
-        power_fit_window=(power_lo, power_hi),
+        power_fit_window=window_used,
         uses_sample_length=uses_length,
         fit_x=fit_x,
         fit_y=fit_y,
         fit_method=FIT_METHOD_NONLINEAR,
         ec1=0.0,
         ec2=0.0,
-        n_window_I=(power_lo, power_hi),
-        n_points_used=0,
+        n_window_I=window_used,
+        n_points_used=points_used,
         sigma_Ic=sigma_Ic,
         sigma_n=sigma_n,
         r_squared=r_squared,
         ramp_inductive_ratio=ratio,
         ramp_too_fast=ratio > RAMP_INDUCTIVE_WARN_RATIO,
-        insufficient_n_points=False,
+        insufficient_n_points=points_used < MIN_NONLINEAR_WINDOW_POINTS,
         thermal_offset_applied=thermal_applied,
         weighting_mode=weight_mode,
         baseline_mode=baseline_mode,

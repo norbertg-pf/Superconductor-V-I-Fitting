@@ -1,5 +1,34 @@
 # Changes vs `master`
 
+## Fit-logic audit (11 Dec 2026, branch `fit-logic-audit`)
+
+Main point: Ic and n stay the same to the last digit. Their standard errors, the thermal offset and two trims were wrong.
+Measured on synthetic ramps with a known truth (Ic 1000 A, n 25, 10 cm tap, 0.3 µV noise at 100 S/s, 200 runs;
+`tests/test_fit_logic_audit.py`, 12 tests that fail on `8154192`).
+
+| # | Fault | Before | After |
+|---|---|---|---|
+| 1 | Step 2 trims the ramp start (5 % of Imax) before Step 1 looks for I = 0 (2 % of Imax): V_ofs is never subtracted in Run Fit | L 0.499 µH, ramp ratio 0.499 (truth 0.200) | L 0.198 µH, ratio 0.198 |
+| 2 | Log-log σ from polyfit of the SMOOTHED points (correlated) | σ(Ic) 0.011 A, σ(n) 0.012; real scatter 0.143 A, 0.200; 13 % and 8 % of runs inside ±2σ | σ 0.148 A, 0.195; 97 % and 96 % inside ±2σ |
+| 3 | σ of both methods leaves out the error of the Step 4 line (V0, R) | non-linear σ(n) 64 % inside ±2σ | 96 % |
+| 4 | Quench trim cuts 1 % of ALL points before the drop | 30 min rest before the ramp: data cut at 886 A, fit fails | data to 1070 A, Ic 1000.04 A |
+| 5 | "Lock Ec2/Ec1 = 10" box not passed to the fit; profiles default to unlocked, Clear unticks it | live fit always locked, replay unlocked | one default: locked (IEC decade) |
+| 6 | Non-linear window can only shrink (`min(power_hi, Ic)`); reported window and N not the ones used | N = 0 | window and N of the last fit |
+| 7 | No covariance gives σ = 0 (reads as exact) | "Ic = 1000 A" | "± n/a" |
+| 8 | Without the tap, Ec1/Ec2 labelled µV but read as mV | factor 1000 between label and value | label mV |
+| 9 | `import fitting.service` runs `git rev-list` (build number) | one subprocess per import | at first use of `__version__` |
+| 10 | Auto-Ec: a missing Ec1 cap let the window slide one decade down | | missing cap keeps the start pair |
+
+How σ is now computed: the noise of the measured points (robust MAD of first differences near the window) goes
+through the Savitzky-Golay filter (its exact transpose, `_savgol_transpose`) and the weighted line (delta method),
+plus the covariance of the Step 4 line (`baseline_covariance`). Not included: correlated noise (drift, pick-up),
+the noise of the current and the choice of the window. Values with σ: R², Ic and n are unchanged.
+
+Not changed, to decide: Load file resets all Step settings (a loaded preset is lost); the startup preset and Clear
+have different defaults (linear window 5-40 % against 15-50 %); edits of one curve go to all curve profiles; the
+residual plot has no switch; Theil-Sen uses 200 points of the window; the default weighting (Weighted, with a
+transition emphasis) is not the plain IEC regression.
+
 Scope: only the files that affect `python -m fitting` (the `fitting/` package,
 plus `pyproject.toml`/`uv.lock` for the new dependency). Data files, ad-hoc
 scripts, and session notes from this working copy are intentionally excluded.

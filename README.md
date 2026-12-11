@@ -140,7 +140,7 @@ or outside the window and are excluded.
 The procedure is: fit `V_ofs + R·I` on points well below `I_c`, subtract
 it to get `V′(I)`, then on the **decade window** `[E_c1, E_c2]` fit
 `log₁₀ V′` vs `log₁₀ I` with `numpy.polyfit` (closed form, no iteration).
-The slope is **`n`**; **`I_c`** is the current at which `V′ = E_c2`.
+The slope is **`n`**; **`I_c`** is the current at which `V′ = E_c2`. The smoothed curve sets the window and the line; the standard errors carry the noise of the measured points through the smoothing and add the error of the baseline (`CHANGES.md`, fit-logic audit).
 
 **IEC 61788 defaults:** `E_c2 = 1 µV/cm` (criterion for HTS at 77 K),
 `E_c1 = 0.1 µV/cm`, ≥ 50 samples inside the decade. Without a sample
@@ -202,7 +202,7 @@ round-trips through LabVIEW, OriginLab and Python.
 |---|---|---|
 | `Ic` | A | Critical current at the chosen criterion. |
 | `n` | — | n-value (transition sharpness). |
-| `sigma_Ic` / `sigma_n` | A / — | 1-σ uncertainties from the covariance matrix. |
+| `sigma_Ic` / `sigma_n` | A / — | 1-σ standard errors: the measured noise through the smoothing and the fit, plus the error of the Step 4 line (white noise assumed). NaN without a covariance. |
 | `R_squared` | — | Coefficient of determination of the power-law fit. |
 
 **Criterion & n-window**

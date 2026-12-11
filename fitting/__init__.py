@@ -64,7 +64,9 @@ def get_app_version_label() -> str:
     return f"{BASE_VERSION} (build {build})"
 
 
-__version__ = get_app_version_label()
+# ``__version__`` is computed at first use (module ``__getattr__`` below):
+# it runs ``git rev-list``, which an import of ``fitting.service`` by a host
+# program (headless scripts, TapLab) must not start.
 
 # Tab-layer symbols require PyQt5 / pyqtgraph — exposed lazily via __getattr__
 # so that plain ``from src.fitting.service import ...`` works without Qt.
@@ -115,6 +117,10 @@ def _ensure_tab_patches_applied() -> None:
 
 
 def __getattr__(name):
+    if name == "__version__":
+        value = get_app_version_label()
+        globals()["__version__"] = value
+        return value
     if name in _LAZY_TAB:
         from . import tab as _tab
         _ensure_tab_patches_applied()
